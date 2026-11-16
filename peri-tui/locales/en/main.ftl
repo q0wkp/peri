@@ -100,6 +100,8 @@ statusbar-mcp-failed =  MCP failed: { $msg }
 # ---- Status Bar Shortcut Hints ----
 
 statusbar-hint-quit-pending =  Press Ctrl+C again to quit, other keys cancel 
+tui-escape-cleaning = The UI is not responding; cleaning up…
+tui-teardown-interrupted = Interrupted; waiting at most { $seconds } seconds for cleanup. Press Ctrl+C again to quit immediately.
 statusbar-hint-popup =  Esc: close | Enter: confirm 
 statusbar-hint-menu =  Esc: close | Tab: navigate | Enter: select 
 statusbar-hint-main =  /: commands | Shift+Enter: newline | Shift+Tab: mode 

@@ -64,6 +64,7 @@ async-trait.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 parking_lot.workspace = true
+futures.workspace = true
 arboard = "3"
 png = "0.18"
 base64 = { version = "0.23.1", features = ["alloc"] }

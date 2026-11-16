@@ -900,6 +900,7 @@ pub(crate) fn push_acp_state(state: &mut BridgeState) {
     let state_ref = ACP_STATE.state();
     let mut acp = state_ref.write();
     if *acp != snapshot {
+        crate::kit::ctrl_c::observe_loading(acp.is_loading, snapshot.is_loading);
         *acp = snapshot;
     }
 }

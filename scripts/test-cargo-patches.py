@@ -44,6 +44,7 @@ class CargoPatchTests(unittest.TestCase):
                     resolved_ids = {node["id"] for node in metadata["resolve"]["nodes"]}
                     for name, version in (
                         ("rmcp", "3.9.0"), ("hyper-util", "0.1.21"),
+                        ("ratatui-kit", "0.12.0"),
                         ("tokio", "1.53.1"), ("mio", "1.2.3"),
                     ):
                         matches = [package for package in packages if package["name"] == name]
@@ -51,7 +52,7 @@ class CargoPatchTests(unittest.TestCase):
                         package = matches[0]
                         self.assertIn(package["id"], resolved_ids, name)
                         self.assertEqual(package["version"], version, name)
-                        if name in ("rmcp", "hyper-util"):
+                        if name in ("rmcp", "hyper-util", "ratatui-kit"):
                             self.assertIsNone(package["source"], name)
                             expected = REPO_ROOT / "target" / f"peri-{name}-patches"
                             self.assertTrue(

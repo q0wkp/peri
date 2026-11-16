@@ -3,6 +3,8 @@
 //! Unix commands start in a new session without an inherited controlling terminal.
 //! Stdio descriptors remain the caller's responsibility; session isolation is not FD isolation.
 //! Unix descendants that deliberately leave the group are outside this ownership boundary.
+//! If Peri dies without running owner cleanup, Unix groups are killed by a lifeline guard
+//! and Windows Jobs by handle closure; neither depends on Peri code still executing.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,8 @@ use tokio::process::{Child, Command};
 
 #[cfg(unix)]
 mod broker;
+#[cfg(unix)]
+mod lifeline;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -25,19 +29,32 @@ pub struct ProcessTree {
     terminate_on_drop: bool,
     #[cfg(unix)]
     broker: Option<broker::Registration>,
+    #[cfg(unix)]
+    lifeline: Option<std::sync::Arc<lifeline::Lifeline>>,
     #[cfg(windows)]
     job: windows::WindowsJob,
 }
 
 impl ProcessTree {
     pub fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        let broker = broker::Registration::from_environment()?;
+        // With a broker the SDK supervisor reserves PGIDs and owns crash cleanup; a second
+        // killer could free a PGID before the supervisor releases it.
+        #[cfg(unix)]
+        let lifeline = match broker {
+            Some(_) => None,
+            None => Some(lifeline::Lifeline::current()?),
+        };
         Ok(Self {
             attempted: false,
             pid: None,
             settled: AtomicBool::new(false),
             terminate_on_drop: true,
             #[cfg(unix)]
-            broker: broker::Registration::from_environment()?,
+            broker,
+            #[cfg(unix)]
+            lifeline,
             #[cfg(windows)]
             job: windows::WindowsJob::new()?,
         })
@@ -62,6 +79,8 @@ impl ProcessTree {
         unix::prepare(command);
         if let Some(broker) = &self.broker {
             broker.prepare_std(command);
+        } else if let Some(lifeline) = &self.lifeline {
+            lifeline.prepare_std(command);
         }
     }
 
@@ -73,6 +92,9 @@ impl ProcessTree {
         self.attempted = true;
         self.pid = Some(pid);
         if pid > 0 && i32::try_from(pid).is_ok() {
+            if self.lifeline.is_some() {
+                lifeline::register_group(pid)?;
+            }
             Ok(())
         } else {
             Err(io::Error::other("child process group unavailable"))
@@ -98,7 +120,13 @@ impl ProcessTree {
         return self.job.attach_and_resume(child);
         #[cfg(not(windows))]
         match self.pid {
-            Some(pid) if pid > 0 && i32::try_from(pid).is_ok() => Ok(()),
+            Some(pid) if pid > 0 && i32::try_from(pid).is_ok() => {
+                #[cfg(unix)]
+                if self.lifeline.is_some() {
+                    lifeline::register_group(pid)?;
+                }
+                Ok(())
+            }
             _ => Err(io::Error::other("child process group unavailable")),
         }
     }
@@ -117,9 +145,15 @@ impl ProcessTree {
         });
         #[cfg(not(any(unix, windows)))]
         let stopped = false;
-        if stopped {
-            // Once absence is observed, never probe or signal a subsequently reused group ID.
-            self.settled.store(true, Ordering::Release);
+        // Once absence is observed, never probe or signal a subsequently reused group ID.
+        if stopped && !self.settled.swap(true, Ordering::AcqRel) {
+            #[cfg(unix)]
+            if self.lifeline.is_some() {
+                if let Some(pid) = self.pid {
+                    // Failure means the guard is gone, so it holds no entry to withdraw.
+                    let _ = lifeline::unregister_group(pid);
+                }
+            }
         }
         stopped
     }
@@ -148,9 +182,17 @@ impl ProcessTree {
 
     /// Explicitly transfer unmanaged process lifetime to a standalone caller.
     /// Session-owned execution must never use this escape hatch.
+    /// Unix requires a prior attach so the crash-cleanup registration can be withdrawn.
     pub fn disarm(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         self.job.disarm()?;
+        #[cfg(unix)]
+        if self.lifeline.is_some() {
+            let pid = self
+                .pid
+                .ok_or_else(|| io::Error::other("process tree must be attached before disarm"))?;
+            lifeline::unregister_group(pid)?;
+        }
         self.terminate_on_drop = false;
         Ok(())
     }

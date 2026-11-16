@@ -108,6 +108,12 @@ pub fn clear() {
     }
 }
 
+/// Clear a terminal status through an independently opened terminal handle.
+/// The escape path uses this because stdout may be held by a stuck renderer.
+pub(crate) fn clear_to(writer: &mut impl Write, is_tty: bool) -> std::io::Result<()> {
+    emit_clear(writer, &process_env, is_tty)
+}
+
 fn process_env(name: &str) -> Option<String> {
     std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }

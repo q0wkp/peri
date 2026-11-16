@@ -37,3 +37,15 @@
 - **Scope**：输入、截断、换行和终端坐标。
 - **Rule**：输入与显示文本按 Unicode 字符边界处理；终端列宽用 `unicode_width`；`u16` 几何计算做饱和或显式边界处理，不以 `.len()` 代表显示宽度。
 - **Verify**：`cargo test -p peri-tui --lib`；人工检查新增文本测量、截断和坐标运算。
+
+### TUI-INPUT-001
+
+- **Scope**：终端输入读取与按时间判定的快捷键（Ctrl+C 双击、Esc 双击等）。
+- **Rule**：`kit/terminal_input` 的读线程是进程内唯一的 stdin 读者；其他代码不得调用 `crossterm::event::{read, poll}` 或创建 `EventStream`，fullscreen 一律经 `PeriTerminal` + `fullscreen_with_terminal` 进入。handler 的时间判定使用 `terminal_input::event_instant()`（按键时刻），无当前事件时才回退 `peri_time::monotonic_now()`；不得以处理时刻做防重入或双击判定。Ctrl+C 的语义只由 UI handler 裁决，读线程只判断 UI 活性（逃生通道）。
+- **Verify**：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui --lib -- kit::terminal_input kit::event_handlers kit::ctrl_c`；`rg 'event::(read|poll)\(|\bEventStream::new' peri-tui/src` 仅命中 `kit/terminal_input/reader.rs`。
+
+### TUI-EXIT-001
+
+- **Scope**：UI 卡死后的 Ctrl+C 逃生退出。
+- **Rule**：逃生流程须将终端恢复、OSC 7501 清理、用户提示和清理任务放在相互独立且有界的步骤中；不得等待 UI 持有的 stdout 锁才能清除程序状态或打印提示。OSC 清理遵守原 stdout TTY 与 `PERI_PROGRAM_STATUS` 开关；会话恢复提示须在进入 fullscreen 前捕获，并通过 stderr 告知用户；无会话时不打印。步骤失败或超时不得阻止后续步骤与退出。
+- **Verify**：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui --lib -- kit::terminal_input`；`./scripts/cargo-rmcp-patched.sh test --locked -p peri-tui --lib -- kit::program_status::tests`；检查逃生恢复通过独立终端句柄写 `state=clear`，非 TTY 或关闭开关时不发送，提示走 stderr。

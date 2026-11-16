@@ -60,6 +60,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         &mut hooks,
         Handler::from(move |_: ()| {
             if let Some(mut f) = exit_for_ctrl_c.lock().take() {
+                crate::kit::terminal_input::mark_exit_committed();
                 f();
             }
         }),
@@ -75,6 +76,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if exit_requested_val {
                 info!("app_shell: /exit received, calling exit_fn");
                 if let Some(mut f) = exit_for_cmd.lock().take() {
+                    crate::kit::terminal_input::mark_exit_committed();
                     f();
                 }
             }

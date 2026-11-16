@@ -99,6 +99,8 @@ statusbar-mcp-failed =  MCP 失败: { $msg }
 # ---- Status Bar Shortcut Hints ----
 
 statusbar-hint-quit-pending =  再次按 Ctrl+C 退出，其他键取消 
+tui-escape-cleaning = UI 无响应，正在清理…
+tui-teardown-interrupted = 已中断，最多再等待 { $seconds } 秒完成清理；再次按 Ctrl+C 立即退出。
 statusbar-hint-popup =  Esc: 关闭 | Enter: 确认 
 statusbar-hint-menu =  Esc: 关闭 | Tab: 导航 | Enter: 选择 
 statusbar-hint-main =  /: 命令 | Shift+Enter: 换行 | Shift+Tab: 模式 

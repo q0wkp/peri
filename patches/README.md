@@ -44,6 +44,14 @@ Emscripten 目标固定 Cloudflare 的 Mio 与 Tokio 分支。`reqwest 0.13.4` �
 
 [`hyper-util 0.1.21`](hyper-util-0.1.21-emscripten-dns.patch) 的默认 GAI resolver 原本调用 `spawn_blocking`，Emscripten 无法启动 worker thread。目标专用补丁把域名查找交给 Cloudflare Tokio 的异步 DNS，原生目标仍用原解析器。脚本按固定发布包 SHA-256 获取并校验该补丁；`Cargo.lock` 锁定 patched crate。
 
+[`ratatui-kit 0.12.0`](ratatui-kit-0.12.0-input-first.patch) 的补丁修正渲染循环的输入饥饿：上游 `select(组件状态唤醒, 下一个输入)` 先 poll 状态，流式输出时状态几乎恒就绪，按键被无限推迟（表现为连按 Ctrl+C 卡顿、第二次不被识别）。补丁做三处改动：
+
+1. `render/tree.rs`：输入先于状态唤醒 poll；就绪输入逐个分发，只有无副作用的事件（如无人消费的鼠标移动）在一帧内连续排空，改变画面或组件状态的事件之后必先重绘（handler 可能捕获了渲染时的视口、选中项等值）。不变式「取出一个事件即分发，不预取」让终端实现可把按键时间戳与正在分发的事件对应。
+2. `terminal/mod.rs`：`TerminalImpl::frame_pacer` 默认方法（缺省 `None`，即上游行为），由实现方用自己的运行时计时器节流状态驱动的重绘；节流等待期间输入照常分发，输入触发的重绘不节流。
+3. `element/element_ext.rs`：`ElementExt::fullscreen_with_terminal` 接收调用方构造的 `Terminal<T>`，Peri 以此注入独立读线程的 `PeriTerminal`（见 `docs/standards/tui.md` 的 TUI-INPUT-001）。
+
+补丁内测试覆盖输入优先（旧循环下该测试因帧数超限失败）、帧节流、空闲事件排空、每事件只分发一次与 hover 逐次重绘。ratatui-kit 不是 workspace 成员，而缓存目录位于本仓库 workspace 之内，需复制到仓库外运行：`cp -r target/peri-ratatui-kit-patches/<patch-sha256>/ratatui-kit-0.12.0 /tmp/ratatui-kit-check && cd /tmp/ratatui-kit-check && cargo test --lib --all-features`（`ratatui-kit-markdown` 依赖同一版本，一并使用补丁）。更新补丁：在解包的发布源码中修改并 `git diff > patches/ratatui-kit-0.12.0-input-first.patch`；锁文件只需 ratatui-kit 条目去掉 `source`/`checksum`（本地 path 源），不要用全量 `cargo update`。上游 PR 合入后删除本补丁。
+
 WASM 构建还使用 [`scripts/prepare-emscripten.sh`](../scripts/prepare-emscripten.sh) 对 Emscripten 6.0.10 前端幂等应用 Cloudflare `worker-build` 的 [epoll listener](emscripten/epoll-listeners.patch) 和 [异步 DNS](emscripten/noderawsockets-dns.patch) 补丁，来源固定在 [workers-rs b57ba6e](https://github.com/cloudflare/workers-rs/tree/b57ba6ef8198c65499c2f92b1845cc2412dd6e8c/worker-build/patches/emscripten)。它们分别补足 Tokio 事件循环及 `tokio::net` 链接需要的四个导出；网络连接还需要 `-sNODERAWSOCKETS`。额外的 [Bun TCP 补丁](emscripten/noderawsockets-bun.patch)只在 Bun 宿主跳过 Emscripten 对未实现 `process.binding('tcp_wrap')` 的调用，Node 仍保留原来的同步预绑定行为。[Workers 模块 URL 补丁](emscripten/workers-module-url.patch)在 `import.meta.url` 缺失时使用 Emscripten 已有的 `Module.mainScriptUrlOrBlob` 选项；Workers 入口提供该值。更换 Emscripten 版本时须重新核对补丁并更新固定版本。脚本修改本机安装的 Emscripten 前端源码，补丁文件作为可复现的事实源。
 
 Wrangler 本地 `workerd` 不提供模块 `import.meta.url`，也不允许字符串 `eval`。构建使用 `-sDYNAMIC_EXECUTION=0`，Peri 在 Emscripten 目标用 UTC 格式化日期，避免时区查询触发脚本求值。生成的 JS glue 不再后处理。

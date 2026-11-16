@@ -24,7 +24,6 @@ use ratatui_kit::{
         widgets::{Paragraph, Wrap},
     },
 };
-use std::time::Duration;
 
 /// 状态栏第 1 行：权限模式 · cwd · provider/model · bg tasks
 ///（CPU%/MEM/ctx 已迁移 composer footer 资源线，见 input_area.rs）
@@ -278,7 +277,7 @@ fn StatusBarRow2(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Ctrl+C 退出待确认提示——在 hint 行显示，不挤占通知栏。
     let quit_active = quit_pending
         .read()
-        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
+        .is_some_and(|t| now.duration_since(t) < crate::kit::ctrl_c::DOUBLE_PRESS_WINDOW);
     if quit_active {
         let hint = i18n::tr("statusbar-hint-quit-pending");
         return element!(

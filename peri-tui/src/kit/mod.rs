@@ -22,6 +22,7 @@ pub(crate) mod child_run_routing;
 pub(crate) mod clipboard;
 pub(crate) mod config_service;
 pub(crate) mod context_usage;
+pub(crate) mod ctrl_c;
 pub mod diff_parser;
 pub(crate) mod display_retention;
 pub mod entry;
@@ -74,6 +75,7 @@ pub(crate) mod submit_admission;
 pub mod submit_consumer;
 pub mod submit_request;
 pub mod terminal_caps;
+pub(crate) mod terminal_input;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text_selection;

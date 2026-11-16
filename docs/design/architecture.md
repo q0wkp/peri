@@ -52,7 +52,10 @@ typed 结果；消费者依赖 core。core 只消费共享契约与来源 I/O，
 `peri-process` 是不依赖业务层的 OS 子进程能力：在 spawn 前配置独立进程组或
 Windows 挂起进程，attach 后提供终止请求与实际退出证据。它不拥有 session、
 数据库 lease、协议或 UI；Bash、MCP 和 JavaScript 的各自 owner 持有它并
-负责等待清理。进程树实现不得因复用而引入反向依赖。
+负责等待清理。进程树实现不得因复用而引入反向依赖。Peri 未执行 owner 清理就退出
+（逃生通道 process exit、panic、SIGKILL）时，兜底不依赖 Peri 代码：Unix 由 lifeline
+守护进程在管道 EOF 后 SIGKILL 已登记进程组，Windows 由 Job 句柄关闭触发
+`KILL_ON_JOB_CLOSE`；温和关闭路径不变。
 
 归层判据（三问定层）：
 

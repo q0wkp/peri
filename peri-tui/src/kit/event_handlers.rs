@@ -17,53 +17,56 @@ use ratatui_kit::{
 };
 
 use super::atoms::{
-    ACP_STATE, CANCEL_TX, INPUT_AREA_ESC_PREFIX, LAST_CTRL_C_PROCESSED, LAST_ESC_TIME,
-    MODE_HIGHLIGHT_UNTIL, MODEL_HIGHLIGHT_UNTIL, NOTIFICATION, PROVIDER_HIGHLIGHT_UNTIL,
-    QUIT_PENDING_SINCE,
+    ACP_STATE, CANCEL_TX, INPUT_AREA_ESC_PREFIX, LAST_ESC_TIME, MODE_HIGHLIGHT_UNTIL,
+    MODEL_HIGHLIGHT_UNTIL, NOTIFICATION, PROVIDER_HIGHLIGHT_UNTIL, QUIT_PENDING_SINCE,
 };
+use std::time::Instant;
+
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
 use crate::kit::ask_user_action::AskUserResponseAction;
 use crate::kit::atoms::{
     ACTIVE_PANEL, ASK_USER_PENDING, ASK_USER_RESPONSE_TX, Notification, POPUP_KIND, PopupKind,
 };
+use crate::kit::ctrl_c::{self, CtrlCAction};
 use crate::kit::focus_router::{
     FocusLayer, GlobalShortcut, active_layer, classify_global_shortcut,
 };
 use crate::kit::panel_registry::close_active_panel;
 use crate::kit::popup_overlay::{close_popup, open_popup};
+use crate::kit::terminal_input;
 use tracing::info;
 
-/// Ctrl+C 的行为由状态纯函数决定，确保可测试。
-#[derive(Debug, PartialEq, Eq)]
-enum CtrlCAction {
-    /// 发送取消请求给 agent（loading 状态）
-    Cancel,
-    /// 启动或重置退出倒计时
-    FirstQuit,
-    /// 1 秒内双击——立即退出
-    Quit,
-}
-
-/// 根据 loading 状态和退出计时器决定 Ctrl+C 的行为。
+/// 按一次 Ctrl+C 的完整状态迁移（读写 atom、发取消）；`Quit` 由调用方执行退出。
 ///
-/// 纯函数——不依赖全局状态，输入决定输出。
-fn determine_ctrl_c_action(
-    loading: bool,
-    quit_pending: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> CtrlCAction {
-    if loading {
-        CtrlCAction::Cancel
-    } else {
-        match quit_pending {
-            None => CtrlCAction::FirstQuit,
-            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(1) => {
-                CtrlCAction::Quit
+/// `pressed_at` 必须是按键时刻（见 `terminal_input::event_instant`），而不是处理时刻：
+/// UI 繁忙时输入会积压，按处理时刻判定会把真实双击误判为单击或重复。
+fn apply_ctrl_c(pressed_at: Instant) -> CtrlCAction {
+    let loading = ACP_STATE.state().read().is_loading;
+    let epoch = ctrl_c::loading_epoch();
+    let cancel_sent = ctrl_c::cancel_sent_in(epoch);
+    let pending = *QUIT_PENDING_SINCE.state().read();
+
+    let action = ctrl_c::determine_ctrl_c_action(loading, cancel_sent, pending, pressed_at);
+    match action {
+        CtrlCAction::Cancel => {
+            *QUIT_PENDING_SINCE.state().write() = None;
+            ctrl_c::mark_cancel_sent(epoch);
+            if let Some(tx) = CANCEL_TX.get() {
+                let _ = tx.send(());
+                show_cancel_notification(peri_time::monotonic_now());
             }
-            Some(_) => CtrlCAction::FirstQuit,
+        }
+        CtrlCAction::FirstQuit => {
+            *QUIT_PENDING_SINCE.state().write() = Some(pressed_at);
+            // 提示由 StatusBarRow2 订阅 QUIT_PENDING_SINCE 直接渲染，不走 NOTIFICATION
+            info!("再次按 Ctrl+C 退出");
+        }
+        CtrlCAction::Quit => {
+            *QUIT_PENDING_SINCE.state().write() = None;
         }
     }
+    action
 }
 
 /// Global Layer: 不可阻断的快捷键。
@@ -88,45 +91,13 @@ pub fn register_global_handlers(hooks: &mut Hooks, mut exit: Handler<'static, ()
 
         match classify_global_shortcut(&key) {
             Some(GlobalShortcut::Quit) => {
-                // 防重入：同一 Ctrl+C 事件在 200ms 内只能处理一次。
-                // ratatui-kit 在事件处理中写 atom 后可能触发重渲染并二次分发同一事件，
-                // 导致 FirstQuit 写入 QUIT_PENDING_SINCE 后第二次进入立即命中 Quit 分支。
-                // 200ms 远小于人类双击间隔（~500ms），仅屏蔽框架级重放。
-                let now = peri_time::monotonic_now();
-                let last_processed = *LAST_CTRL_C_PROCESSED.state().read();
-                const REENTRY_GUARD_MS: u64 = 200;
-                if let Some(last) = last_processed
-                    && now.duration_since(last) < std::time::Duration::from_millis(REENTRY_GUARD_MS)
-                {
-                    tracing::warn!(
-                        elapsed_ms = now.duration_since(last).as_millis(),
-                        "Ctrl+C reentrant guard: skipping duplicate dispatch"
-                    );
-                    return EventResult::Consumed;
-                }
-                *LAST_CTRL_C_PROCESSED.state().write() = Some(now);
-
-                let loading = ACP_STATE.state().read().is_loading;
-                let pending = *QUIT_PENDING_SINCE.state().read();
-
-                match determine_ctrl_c_action(loading, pending, now) {
-                    CtrlCAction::Cancel => {
-                        *QUIT_PENDING_SINCE.state().write() = None;
-                        if let Some(tx) = CANCEL_TX.get() {
-                            let _ = tx.send(());
-                            show_cancel_notification(now);
-                        }
-                    }
-                    CtrlCAction::FirstQuit => {
-                        *QUIT_PENDING_SINCE.state().write() = Some(now);
-                        // 提示由 StatusBarRow2 订阅 QUIT_PENDING_SINCE 直接渲染，不走 NOTIFICATION
-                        info!("再次按 Ctrl+C 退出");
-                        info!("再次按 Ctrl+C 退出");
-                    }
-                    CtrlCAction::Quit => {
-                        *QUIT_PENDING_SINCE.state().write() = None;
-                        exit(());
-                    }
+                let pressed_at =
+                    terminal_input::event_instant().unwrap_or_else(peri_time::monotonic_now);
+                let action = apply_ctrl_c(pressed_at);
+                // 语义已裁决：告知逃生通道 UI 仍存活，避免把慢帧误判为卡死。
+                terminal_input::ack_current_event();
+                if action == CtrlCAction::Quit {
+                    exit(());
                 }
                 EventResult::Consumed
             }
@@ -206,7 +177,8 @@ pub fn register_root_handlers(hooks: &mut Hooks) {
                         FocusLayer::Input | FocusLayer::Message => {}
                     }
 
-                    let now = peri_time::monotonic_now();
+                    let now =
+                        terminal_input::event_instant().unwrap_or_else(peri_time::monotonic_now);
                     let last_esc = *LAST_ESC_TIME.state().read();
                     let is_double_esc = last_esc
                         .map(|t| now.duration_since(t) < std::time::Duration::from_millis(500))

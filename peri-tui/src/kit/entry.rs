@@ -28,14 +28,15 @@ use crate::kit::rewind_action::spawn_rewind_consumer;
 use crate::kit::service_snapshot::{SnapshotSource, spawn_service_snapshot};
 use crate::kit::submit_consumer::{spawn_cancel_consumer, spawn_submit_consumer};
 use crate::kit::submit_request::SubmitRequest;
+use crate::kit::terminal_input;
 use crate::kit::thread_load_consumer::{ThreadLoadDispatcher, spawn_thread_load_consumer};
 use crate::kit::ui_command::ui_command_specs;
 use crate::launch::{TuiLaunchOptions, build_app_and_acp, teardown_app};
 use ratatui_kit::{
     crossterm::{
         event::{
-            DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-            EnableMouseCapture,
+            DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+            EnableFocusChange, EnableMouseCapture,
         },
         execute,
     },
@@ -67,7 +68,7 @@ pub async fn run_kit_fullscreen(
     // 2. 构建 App + ACP server/client
     // [Fix P0] panic_notify_rx 不再传给 build_app_and_acp（其仅丢弃）——
     // 改由下方 3a 的消费 task 持有，收到 panic 通知后在状态栏提示用户。
-    let (mut app, mut acp_client) = build_app_and_acp(&opts, None).await?;
+    let (app, mut acp_client) = build_app_and_acp(&opts, None).await?;
 
     // 2b. H2: 把 peri_config 共享句柄塞到全局 OnceLock，让 ModelPanel 等组件
     //     在 #[component] 闭包里能直接 write active_alias。ACP server 持同一 Arc。
@@ -295,6 +296,11 @@ pub async fn run_kit_fullscreen(
         });
     }
 
+    // 逃生通道与正常退出共用同一份 teardown：UI 卡死时由读线程在独立执行上下文中
+    // 调用，故 App 在进入 fullscreen 前转为共享所有权。
+    let app_cwd = app.services.cwd.clone();
+    let app = Arc::new(tokio::sync::Mutex::new(app));
+
     // 首次启动先让向导独占一个 fullscreen 生命周期。成功保存后
     // AppShell 才退出该 pass，随后在同一 App/共享配置上装配 ACP；取消或
     // 关闭向导直接沿 teardown 退出，不能落入无消费者的离线主界面。
@@ -305,31 +311,33 @@ pub async fn run_kit_fullscreen(
             EnableBracketedPaste,
             EnableFocusChange
         );
-        let setup_result = element!(AppShell).fullscreen().await;
+        let setup_result = run_fullscreen_pass(&app, &shutdown).await;
         let _ = execute!(
             std::io::stdout(),
             DisableMouseCapture,
-            DisableBracketedPaste
+            DisableBracketedPaste,
+            DisableFocusChange
         );
         if let Err(error) = setup_result {
             shutdown.cancel();
             crate::kit::program_status::clear();
-            teardown_app(&mut app).await;
-            return Err(error.into());
+            teardown_after_fullscreen(&app).await;
+            return Err(error);
         }
         if !*atoms::SETUP_COMPLETED.state().read() {
             shutdown.cancel();
             crate::kit::program_status::clear();
-            teardown_app(&mut app).await;
+            teardown_after_fullscreen(&app).await;
             return Ok(());
         }
         *atoms::SETUP_PREFLIGHT.state().write() = false;
-        acp_client = match crate::launch::attach_acp(&mut app).await {
+        let attached = crate::launch::attach_acp(&mut *app.lock().await).await;
+        acp_client = match attached {
             Ok(client) => Some(client),
             Err(error) => {
                 shutdown.cancel();
                 crate::kit::program_status::clear();
-                teardown_app(&mut app).await;
+                teardown_after_fullscreen(&app).await;
                 return Err(error);
             }
         };
@@ -338,8 +346,10 @@ pub async fn run_kit_fullscreen(
     // Start snapshots only after setup has either completed and attached ACP,
     // or was skipped for an already configured process. A client-less snapshot
     // would permanently retain offline session/model state.
-    let snapshot_src =
-        build_snapshot_source(&app, acp_client.as_ref().map(|(client, _)| client.clone()));
+    let snapshot_src = build_snapshot_source(
+        &*app.lock().await,
+        acp_client.as_ref().map(|(client, _)| client.clone()),
+    );
     let _snapshot_handle = spawn_service_snapshot(snapshot_src, shutdown.clone());
 
     // A first fullscreen pass owns these transient controls. Clear exit and
@@ -347,7 +357,6 @@ pub async fn run_kit_fullscreen(
     // completion cannot immediately terminate the second pass.
     *atoms::EXIT_REQUESTED.state().write() = false;
     *atoms::QUIT_PENDING_SINCE.state().write() = None;
-    *atoms::LAST_CTRL_C_PROCESSED.state().write() = None;
 
     // 4. 配置就绪后接通 kit 四链路，随后才进入正常交互界面。
     if let Some((client, notification_rx)) = acp_client {
@@ -424,7 +433,7 @@ pub async fn run_kit_fullscreen(
             client.clone(),
         );
         let _bridge_handle = spawn_acp_bridge(bridge_rx, shutdown.clone(), client.clone());
-        let cwd = app.services.cwd.clone();
+        let cwd = app_cwd.clone();
         let cwd_for_init = cwd.clone();
         // Establish resume/continue ownership before any spawned submit task can
         // choose session/new. The reservation and later ensure/load decision are
@@ -517,7 +526,7 @@ pub async fn run_kit_fullscreen(
         //     client gate 的 startup load，不与普通 `/thread` channel 竞争。
         if opts.resume_session.is_some() || opts.continue_session {
             let restore_client = client.clone();
-            let cwd_for_restore = app.services.cwd.clone();
+            let cwd_for_restore = app_cwd.clone();
             let resume_id = opts.resume_session.clone();
             tokio::spawn(async move {
                 let thread_id = match resume_id.as_deref() {
@@ -581,11 +590,12 @@ pub async fn run_kit_fullscreen(
         }
     });
 
-    let result = element!(AppShell).fullscreen().await;
+    let result = run_fullscreen_pass(&app, &shutdown).await;
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        DisableFocusChange
     );
 
     // 正常退出：清除 OSC 7501 根记录——done/error 会跨进程存活，不清会留在外层。
@@ -599,10 +609,65 @@ pub async fn run_kit_fullscreen(
     shutdown.cancel();
 
     // 7. 单次 teardown；随后 App Drop，不建立后台重试或完整 drain 保证。
-    teardown_app(&mut app).await;
+    teardown_after_fullscreen(&app).await;
 
-    result?;
-    Ok(())
+    result
+}
+
+type SharedApp = Arc<tokio::sync::Mutex<crate::app::App>>;
+
+/// 运行一个 AppShell fullscreen pass：终端输入由独立读线程提供，UI 卡死时可经
+/// 逃生通道执行与正常退出相同的清理后退出。读线程的错误在 UI 返回后上抛。
+async fn run_fullscreen_pass(app: &SharedApp, shutdown: &CancellationToken) -> Result<()> {
+    let cleanup_app = app.clone();
+    let cleanup_shutdown = shutdown.clone();
+    terminal_input::install_cleanup(terminal_input::EmergencyCleanup {
+        handle: tokio::runtime::Handle::current(),
+        run: Box::new(move || {
+            Box::pin(async move {
+                cleanup_shutdown.cancel();
+                teardown_app(&mut *cleanup_app.lock().await).await;
+            })
+        }),
+    });
+    let pass = async {
+        let (terminal, reader) =
+            terminal_input::PeriTerminal::new(crate::i18n::tr("tui-escape-cleaning"))?;
+        let terminal = ratatui_kit::Terminal::new(terminal)?;
+        let ui = element!(AppShell)
+            .fullscreen_with_terminal(terminal, RunOptions::default())
+            .await;
+        Ok::<_, std::io::Error>((ui, reader.take()))
+    }
+    .await;
+    // 正常路径自己执行 teardown；不清除会让闭包持有的 App 晚于本函数释放。
+    terminal_input::clear_cleanup();
+    let (ui, reader) = pass?;
+    match (ui, reader) {
+        (Ok(()), reader) => Ok(reader?),
+        (Err(ui), Ok(())) => Err(ui.into()),
+        (Err(ui), Err(reader)) => {
+            tracing::error!(error = %reader, "terminal input reader failed alongside UI error");
+            Err(ui.into())
+        }
+    }
+}
+
+/// UI 退出后的 teardown。终端已恢复，Ctrl+C 重新成为 SIGINT：期间按下限时退出，
+/// 不能让卡住的清理把进程挂住。
+async fn teardown_after_fullscreen(app: &SharedApp) {
+    let notice = crate::i18n::tr_args(
+        "tui-teardown-interrupted",
+        &[(
+            "seconds".to_string(),
+            fluent_bundle::FluentValue::from(
+                terminal_input::emergency::CLEANUP_BUDGET.as_secs() as i64
+            ),
+        )],
+    );
+    let guard = terminal_input::spawn_teardown_interrupt_guard(notice);
+    teardown_app(&mut *app.lock().await).await;
+    guard.abort();
 }
 
 /// 从 `App.services` 提取 Arc 共享字段构造 `SnapshotSource`。

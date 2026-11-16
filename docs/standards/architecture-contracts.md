@@ -125,6 +125,12 @@
 - **Rule**：受管理子进程在执行用户命令及 broker 登记前建立独立 OS session 和专属进程组，不继承宿主控制终端；仅重定向 stdin/stdout/stderr 或调用 `setpgid` 不满足该隔离。隔离与 broker 登记失败须使启动失败，不得回落到共享控制终端，也不得通过忽略宿主 `SIGTTIN` 掩盖前台身份错误。标准 IO 仍由协议/tool adapter 显式配置；该隔离不禁止子进程主动创建终端或脱组，不构成安全沙箱。进程组所有权、broker anchor 与实际退出证明保留既有生命周期语义，发送终止信号不等于已停止。真正交互执行须使用独立 PTY，不把宿主 TUI 控制终端交给非交互子进程。
 - **Verify**：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-process`；`peri-process/tests/pty_isolation.rs` 验证同步/异步准备及 broker 路径下子进程不能打开宿主 `/dev/tty`、前台 PGID 保持、宿主仍可读 PTY，并在可用时执行不读取用户配置的交互式 zsh；相关 Shell、hook 与 MCP owner 的取消/关闭回归同步验证。Windows Job 生命周期保持原契约；非本机目标的交叉编译不能替代运行验收。
 
+### ARC-PROCESS-ORPHAN-001
+
+- **Scope**：经 `ProcessTree` 管理的全部子进程（MCP stdio、Bash 前台/后台、command hook、monitor、JavaScript runtime、Git 等短命令）。
+- **Rule**：Peri 以任何方式结束（含逃生通道限时清理后的 process exit、panic、SIGKILL）时，已管理的子进程树须由不依赖 Peri 代码继续执行的机制回收：Unix 由 `peri-process` lifeline 守护进程在 Peri 写端被内核关闭后 SIGKILL 已登记进程组；父进程同时保留已 attach 的 PGID 集合，守护进程意外退出后，新守护进程重放仍存活的登记。Windows 由 Job 句柄关闭触发 `KILL_ON_JOB_CLOSE`。该机制只是兜底，不替代 owner 的温和关闭与退出等待；兜底准备或重放失败须使新 spawn 失败；只有 `disarm` 的进程树可存活于 Peri 之后。broker（SDK supervisor）模式由 supervisor 负责崩溃回收，不重复登记。脱离所属进程组/Job 的后代不在保证范围。
+- **Verify**：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-process --test parent_death`（Linux/macOS 回归先杀 lifeline guard、验证重放，再 SIGKILL owner 后断言组长与组内孙进程限时消失；同时覆盖 disarm 组存活、spawn 线程退出不误杀）；Windows 本次不验收，不以 Unix 运行结果推断 Windows 行为。
+
 ### ARC-STDIO-001
 
 - **Scope**：ACP stdio/IDE transport 与统一 host。

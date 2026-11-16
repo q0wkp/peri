@@ -1,0 +1,562 @@
+diff --git a/src/element/element_ext.rs b/src/element/element_ext.rs
+index ea9c482..4850cbb 100644
+--- a/src/element/element_ext.rs
++++ b/src/element/element_ext.rs
+@@ -5,7 +5,7 @@ use crate::{
+     component::ComponentHelperExt,
+     props::AnyProps,
+     render::tree::render_loop,
+-    terminal::{CrossTerminal, Terminal},
++    terminal::{CrossTerminal, Terminal, TerminalImpl},
+ };
+ use std::{future::Future, io};
+ 
+@@ -108,6 +108,22 @@ pub trait ElementExt: ElementRepr {
+             Ok(())
+         }
+     }
++
++    // 以调用方提供的终端运行渲染主循环(自定义输入源、帧节流或脚本化测试终端)。
++    //
++    // 调用方负责终端初始化(如先以 `CrossTerminal::new_with_mouse` 进入 raw mode 与
++    // alternate screen);退出时与 `fullscreen_with` 相同,由内部守卫恢复终端。
++    // `terminal` 的 `Drop` 晚于该恢复执行,可作为「渲染循环已完成退出」的信号。
++    fn fullscreen_with_terminal<T>(
++        &mut self,
++        terminal: Terminal<T>,
++        run: RunOptions,
++    ) -> impl Future<Output = io::Result<()>>
++    where
++        T: TerminalImpl<Event = crossterm::event::Event>,
++    {
++        async move { render_loop(self, terminal, run).await }
++    }
+ }
+ 
+ impl<T> ElementExt for T where T: ElementRepr {}
+diff --git a/src/render/tree.rs b/src/render/tree.rs
+index 2a0b82e..8b94694 100644
+--- a/src/render/tree.rs
++++ b/src/render/tree.rs
+@@ -2,7 +2,7 @@ use futures::{
+     FutureExt,
+     future::{Either, select},
+ };
+-use std::io::{self};
++use std::{io, time::Instant};
+ 
+ use crate::{
+     ElementKey,
+@@ -34,6 +34,31 @@ fn should_quit_on_ctrl_c(system_context: &SystemContext, event: &crossterm::even
+     system_context.auto_quit_on_ctrl_c() && CrossTerminal::received_ctrl_c(event.clone())
+ }
+ 
++// 单次排空就绪输入的上限:输入持续涌入时也要周期性回到渲染,避免画面冻结。
++const MAX_INPUT_BATCH: usize = 64;
++
++// 分发一个事件后渲染循环的下一步。
++enum Dispatched {
++    // 自动 Ctrl+C 退出:立即结束循环,不再渲染。
++    Quit,
++    // 事件改变了画面(消费 / hover 变化 / 请求退出):需先重绘再处理下一个事件。
++    Render,
++    // 无人消费且无 hover 变化:可继续处理下一个就绪事件。
++    Idle,
++}
++
++fn dispatch_one(system_context: &mut SystemContext, event: crossterm::event::Event) -> Dispatched {
++    if should_quit_on_ctrl_c(system_context, &event) {
++        return Dispatched::Quit;
++    }
++    let repaint = system_context.input.dispatch(event);
++    if repaint || system_context.should_exit() {
++        Dispatched::Render
++    } else {
++        Dispatched::Idle
++    }
++}
++
+ #[doc(hidden)]
+ pub struct Tree<'a> {
+     root_component: InstantiatedComponent,
+@@ -97,14 +122,31 @@ impl<'a> Tree<'a> {
+         Ok(repaint)
+     }
+ 
++    // 输入优先的渲染循环。
++    //
++    // 不变式:
++    // - 输入先于组件状态唤醒被 poll。流式输出等场景下组件几乎每次都有状态变更,
++    //   若先 poll 状态,输入会被无限推迟(输入饥饿)。
++    // - 从事件流取出一个事件后立即分发,再取下一个;不预取。终端实现可据此把
++    //   「当前事件」的元数据(如按键时间戳)与分发中的 handler 对应。
++    // - 改变画面或组件状态的事件之后必先重绘,再分发下一个事件:handler 可能捕获了
++    //   渲染时计算的值(视口、选中项),同一帧内连续分发会读到过期值。只有无副作用的
++    //   事件(如无人消费的 Moved)才在一帧内连续排空。
++    // - 组件状态唤醒的重绘可由 [`TerminalImpl::frame_pacer`] 节流;节流等待期间输入照常
++    //   分发,输入触发的重绘不节流。
+     async fn render_loop<T: TerminalImpl<Event = crossterm::event::Event>>(
+         &mut self,
+         terminal: &mut Terminal<T>,
+     ) -> io::Result<()> {
+         let mut skip_render = false;
++        let mut last_draw = Instant::now();
+         loop {
+-            if !skip_render && self.render(terminal)? {
+-                continue;
++            if !skip_render {
++                let repaint = self.render(terminal)?;
++                last_draw = Instant::now();
++                if repaint {
++                    continue;
++                }
+             }
+             // 首帧 update 完成后再检查注册,确保无需额外键盘/鼠标事件就能开始 hover。
+             // 惰性升级 any-motion 上报:存在 hover/Move 追踪注册时补开 1003h(只升不降)。
+@@ -119,42 +161,96 @@ impl<'a> Tree<'a> {
+             if self.system_context.should_exit() {
+                 break;
+             }
+-            match select(
+-                self.root_component.wait().boxed_local(),
++
++            // 1. 排空已就绪的输入。
++            let mut drained = 0;
++            let mut needs_render = false;
++            while drained < MAX_INPUT_BATCH {
++                let Some(next) = terminal.next_event().now_or_never() else {
++                    break;
++                };
++                let Some(event) = next else {
++                    // 事件流结束。
++                    return Ok(());
++                };
++                drained += 1;
++                match dispatch_one(&mut self.system_context, event) {
++                    Dispatched::Quit => return Ok(()),
++                    Dispatched::Render => {
++                        needs_render = true;
++                        break;
++                    }
++                    // handler 返回 Ignored 也可能写了 State:以组件变更为准决定是否先重绘。
++                    Dispatched::Idle => {
++                        if self.root_component.wait().now_or_never().is_some() {
++                            needs_render = true;
++                            break;
++                        }
++                    }
++                }
++            }
++            if drained > 0 {
++                // Moved 无消费且 hover 无变化:跳过本轮重绘,继续等待输入或状态变更。
++                skip_render = !needs_render;
++                continue;
++            }
++
++            // 2. 无就绪输入:等待输入或组件状态变更,输入在前。
++            let woke = match select(
+                 terminal.next_event().boxed_local(),
++                self.root_component.wait().boxed_local(),
+             )
+             .await
+             {
+-                // 组件树/状态变更：仅回到循环顶重渲染。
+-                Either::Left(((), _)) => continue,
+-                // 取到一个 raw 事件。
+-                Either::Right((Some(event), _)) => {
+-                    if should_quit_on_ctrl_c(&self.system_context, &event) {
+-                        break;
++                Either::Left((event, _)) => Either::Left(event),
++                Either::Right(((), _)) => Either::Right(()),
++            };
++            match woke {
++                Either::Left(Some(event)) => {
++                    match dispatch_one(&mut self.system_context, event) {
++                        Dispatched::Quit => break,
++                        Dispatched::Render => {}
++                        // handler 若写 State,`root_component.wait()` 的 waker 会立即拉起重绘。
++                        Dispatched::Idle => skip_render = true,
+                     }
+-                    let repaint = self.system_context.input.dispatch(event);
+-                    if repaint || self.system_context.should_exit() {
++                }
++                Either::Left(None) => break,
++                // 3. 组件状态变更:按终端的帧节流合帧,等待期间输入照常分发。
++                Either::Right(()) => {
++                    let Some(pacer) = terminal.frame_pacer(last_draw.elapsed()) else {
+                         continue;
++                    };
++                    let paced = match select(terminal.next_event().boxed_local(), pacer).await {
++                        Either::Left((event, _)) => Some(event),
++                        Either::Right(((), _)) => None,
++                    };
++                    match paced {
++                        // 状态变更仍待重绘,故无论分发结果如何都回到循环顶渲染。
++                        Some(Some(event)) => {
++                            if let Dispatched::Quit = dispatch_one(&mut self.system_context, event)
++                            {
++                                break;
++                            }
++                        }
++                        Some(None) => break,
++                        None => {}
+                     }
+-                    // Moved 无消费且 hover 无变化:跳过本轮重绘直接回 select。
+-                    // handler 若写 State,`root_component.wait()` 的 waker 会立即拉起重绘,
+-                    // 不依赖每事件无条件重绘(observer 型 handler 不得产生副作用的契约由此强化)。
+-                    skip_render = true;
+-                    continue;
+                 }
+-                // 事件流结束。
+-                Either::Right((None, _)) => break,
+             }
+         }
+         Ok(())
+     }
+ }
+ 
+-pub(crate) async fn render_loop<E: ElementRepr>(
++pub(crate) async fn render_loop<E, T>(
+     mut element: E,
+-    mut terminal: Terminal,
++    mut terminal: Terminal<T>,
+     run: RunOptions,
+-) -> io::Result<()> {
++) -> io::Result<()>
++where
++    E: ElementRepr,
++    T: TerminalImpl<Event = crossterm::event::Event>,
++{
+     let helper = element.helper();
+     let mut tree = Tree::new_with_mouse(element.props_mut(), helper, run.mouse);
+     let _restore_guard = RestoreGuard { mouse: run.mouse };
+@@ -348,6 +444,288 @@ mod tests {
+         assert_eq!(motion_upgrades.load(Ordering::Relaxed), 1);
+     }
+ 
++    // ---- 输入优先 / 合帧 / 帧节流 ----
++
++    use futures::{Stream, future::BoxFuture};
++    use std::{
++        collections::VecDeque,
++        pin::Pin,
++        sync::Mutex,
++        task::{Context, Poll},
++        time::Duration,
++    };
++
++    // 脚本化事件流的一步。
++    enum Step {
++        // 就绪事件。
++        Event(Event),
++        // 本次 poll 返回 Pending 并立即自唤醒:模拟「下一次 poll 才到达」的输入。
++        Yield,
++    }
++
++    struct ScriptStream(VecDeque<Step>);
++
++    impl Stream for ScriptStream {
++        type Item = Event;
++
++        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
++            match self.0.pop_front() {
++                Some(Step::Event(event)) => Poll::Ready(Some(event)),
++                Some(Step::Yield) => {
++                    cx.waker().wake_by_ref();
++                    Poll::Pending
++                }
++                None => Poll::Ready(None),
++            }
++        }
++    }
++
++    // 帧数上限:状态唤醒恒就绪时,输入饥饿的旧循环会无限重绘;超限即报错而不是挂起。
++    const MAX_TEST_DRAWS: usize = 50;
++
++    struct PacedTerminal {
++        steps: Option<VecDeque<Step>>,
++        draws: Arc<AtomicUsize>,
++        // `Some` 时每次状态唤醒都返回一个永不就绪的节流计时器。
++        pacer_calls: Option<Arc<AtomicUsize>>,
++    }
++
++    impl PacedTerminal {
++        fn new(steps: Vec<Step>, draws: Arc<AtomicUsize>) -> Self {
++            Self {
++                steps: Some(steps.into()),
++                draws,
++                pacer_calls: None,
++            }
++        }
++    }
++
++    impl TerminalImpl for PacedTerminal {
++        type Event = Event;
++
++        fn event_stream(&mut self) -> io::Result<BoxStream<'static, Self::Event>> {
++            Ok(ScriptStream(self.steps.take().unwrap_or_default()).boxed())
++        }
++
++        fn received_ctrl_c(event: Self::Event) -> bool {
++            CrossTerminal::received_ctrl_c(event)
++        }
++
++        fn draw<F>(&mut self, _f: F) -> io::Result<()>
++        where
++            F: FnOnce(&mut ratatui::Frame),
++        {
++            if self.draws.fetch_add(1, Ordering::Relaxed) + 1 > MAX_TEST_DRAWS {
++                return Err(io::Error::other("input starved: too many frames"));
++            }
++            Ok(())
++        }
++
++        fn insert_before<F>(&mut self, _height: u16, _draw_fn: F) -> io::Result<()>
++        where
++            F: FnOnce(&mut ratatui::buffer::Buffer),
++        {
++            Ok(())
++        }
++
++        fn frame_pacer(&mut self, _since_last_draw: Duration) -> Option<BoxFuture<'static, ()>> {
++            let calls = self.pacer_calls.as_ref()?;
++            calls.fetch_add(1, Ordering::Relaxed);
++            Some(futures::future::pending().boxed())
++        }
++    }
++
++    // 模拟流式输出:每次被 poll 都写一次状态,组件状态唤醒恒就绪。
++    #[crate::component]
++    fn BusyState(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
++        use crate::{UseFuture, UseState};
++        let mut ticks = hooks.use_state(|| 0u64);
++        hooks.use_future(async move {
++            loop {
++                ticks.set(ticks.get().wrapping_add(1));
++                tokio::task::yield_now().await;
++            }
++        });
++        crate::element!(Text(text: "busy"))
++    }
++
++    async fn run_tree(
++        el: &mut AnyElement<'static>,
++        terminal: &mut Terminal<PacedTerminal>,
++        mouse: bool,
++    ) -> io::Result<()> {
++        let helper = el.helper();
++        let mut tree = Tree::new_with_mouse(el.props_mut(), helper, mouse);
++        tree.render_loop(terminal).await
++    }
++
++    // 状态唤醒恒就绪时,输入仍须被及时分发(旧循环先 poll 状态,输入永远轮不到)。
++    #[tokio::test]
++    async fn input_polled_before_ready_wait() {
++        let draws = Arc::new(AtomicUsize::new(0));
++        let mut terminal = Terminal::new(PacedTerminal::new(
++            vec![Step::Yield, Step::Event(ctrl_c_event())],
++            draws.clone(),
++        ))
++        .unwrap();
++        let mut el: AnyElement<'static> = crate::element!(BusyState).into();
++        run_tree(&mut el, &mut terminal, false).await.unwrap();
++        assert!(
++            draws.load(Ordering::Relaxed) <= 3,
++            "draws = {}",
++            draws.load(Ordering::Relaxed)
++        );
++    }
++
++    // 帧节流等待期间状态唤醒不重绘,但输入照常分发。
++    #[tokio::test]
++    async fn pacer_defers_state_redraw_but_serves_input() {
++        let draws = Arc::new(AtomicUsize::new(0));
++        let pacer_calls = Arc::new(AtomicUsize::new(0));
++        let mut inner = PacedTerminal::new(
++            vec![
++                Step::Yield,
++                Step::Yield,
++                Step::Yield,
++                Step::Event(ctrl_c_event()),
++            ],
++            draws.clone(),
++        );
++        inner.pacer_calls = Some(pacer_calls.clone());
++        let mut terminal = Terminal::new(inner).unwrap();
++        let mut el: AnyElement<'static> = crate::element!(BusyState).into();
++        run_tree(&mut el, &mut terminal, false).await.unwrap();
++        assert_eq!(pacer_calls.load(Ordering::Relaxed), 1);
++        assert_eq!(draws.load(Ordering::Relaxed), 1);
++    }
++
++    // 无副作用的就绪事件在同一帧内排空,不逐个重绘。
++    #[tokio::test]
++    async fn ready_idle_inputs_drain_without_redraw() {
++        let draws = Arc::new(AtomicUsize::new(0));
++        let mut steps: Vec<Step> = (0..20).map(|i| Step::Event(moved(i, i))).collect();
++        steps.push(Step::Event(ctrl_c_event()));
++        let mut terminal = Terminal::new(PacedTerminal::new(steps, draws.clone())).unwrap();
++        let mut el: AnyElement<'static> = crate::element!(Text(text: "x")).into();
++        run_tree(&mut el, &mut terminal, false).await.unwrap();
++        assert_eq!(draws.load(Ordering::Relaxed), 1);
++    }
++
++    // 每个事件只分发一次(批处理不得重放事件)。
++    #[derive(Default, crate::Props)]
++    struct CountKeysProps {
++        seen: Arc<AtomicUsize>,
++    }
++
++    #[crate::component]
++    fn CountKeys(props: &CountKeysProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
++        let seen = props.seen.clone();
++        hooks.use_event_handler(EventScope::Global, EventPriority::Normal, move |event| {
++            if matches!(event, Event::Key(_)) {
++                seen.fetch_add(1, Ordering::Relaxed);
++            }
++            EventResult::Ignored
++        });
++        crate::element!(Text(text: "keys"))
++    }
++
++    #[tokio::test]
++    async fn each_ready_event_dispatched_once() {
++        let seen = Arc::new(AtomicUsize::new(0));
++        let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
++        let mut terminal = Terminal::new(PacedTerminal::new(
++            vec![
++                Step::Event(key.clone()),
++                Step::Event(key),
++                Step::Event(ctrl_c_event()),
++            ],
++            Arc::default(),
++        ))
++        .unwrap();
++        let mut el: AnyElement<'static> = crate::element!(CountKeys(seen: seen.clone())).into();
++        run_tree(&mut el, &mut terminal, false).await.unwrap();
++        assert_eq!(seen.load(Ordering::Relaxed), 2);
++    }
++
++    // ---- hover 回归:就绪批次中的每次 hover 变化都必须先重绘 ----
++
++    struct BackendTerminal {
++        events: Vec<Event>,
++        terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
++    }
++
++    impl TerminalImpl for BackendTerminal {
++        type Event = Event;
++
++        fn event_stream(&mut self) -> io::Result<BoxStream<'static, Self::Event>> {
++            Ok(futures::stream::iter(std::mem::take(&mut self.events)).boxed())
++        }
++
++        fn received_ctrl_c(event: Self::Event) -> bool {
++            CrossTerminal::received_ctrl_c(event)
++        }
++
++        fn draw<F>(&mut self, f: F) -> io::Result<()>
++        where
++            F: FnOnce(&mut ratatui::Frame),
++        {
++            // TestBackend 的错误类型为 Infallible。
++            match self.terminal.draw(f) {
++                Ok(_) => Ok(()),
++                Err(never) => match never {},
++            }
++        }
++
++        fn insert_before<F>(&mut self, _height: u16, _draw_fn: F) -> io::Result<()>
++        where
++            F: FnOnce(&mut ratatui::buffer::Buffer),
++        {
++            Ok(())
++        }
++    }
++
++    type HoverLog = Arc<Mutex<Vec<bool>>>;
++
++    #[derive(Default, crate::Props)]
++    struct HoverProbeProps {
++        log: HoverLog,
++    }
++
++    #[crate::component]
++    fn HoverProbe(props: &HoverProbeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
++        use crate::UseHover;
++        let hovered = hooks.use_hover();
++        let mut log = props.log.lock().unwrap();
++        if log.last() != Some(&hovered) {
++            log.push(hovered);
++        }
++        crate::element!(Text(text: if hovered { "IN" } else { "out" }))
++    }
++
++    #[crate::component]
++    fn HoverHalf(props: &HoverProbeProps) -> impl Into<AnyElement<'static>> {
++        let log = props.log.clone();
++        crate::element!(crate::components::View(flex_direction: ratatui::layout::Direction::Horizontal) {
++            HoverProbe(log: log)
++            Text(text: "plain")
++        })
++    }
++
++    #[tokio::test]
++    async fn hover_transitions_in_ready_batch_each_render() {
++        let log = HoverLog::default();
++        let mut terminal = Terminal::new(BackendTerminal {
++            events: vec![moved(2, 2), moved(39, 9), moved(3, 3)],
++            terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap(),
++        })
++        .unwrap();
++        let mut el = crate::element!(HoverHalf(log: log.clone()));
++        let helper = el.helper();
++        let mut tree = Tree::new_with_mouse(el.props_mut(), helper, true);
++        tree.render_loop(&mut terminal).await.unwrap();
++        assert_eq!(*log.lock().unwrap(), vec![false, true, false, true]);
++    }
++
+     #[test]
+     fn tree_with_mouse_configures_system_context() {
+         let mut el = crate::element!(Text(text: "x"));
+diff --git a/src/terminal/mod.rs b/src/terminal/mod.rs
+index b097ff4..11d360a 100644
+--- a/src/terminal/mod.rs
++++ b/src/terminal/mod.rs
+@@ -1,6 +1,6 @@
+-use futures::{StreamExt, stream::BoxStream};
++use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
+ use ratatui::buffer::Buffer;
+-use std::{fmt::Debug, io};
++use std::{fmt::Debug, io, time::Duration};
+ 
+ mod cross_terminal;
+ pub use cross_terminal::CrossTerminal;
+@@ -22,6 +22,15 @@ pub trait TerminalImpl: Send {
+     fn enable_any_motion(&mut self) -> io::Result<()> {
+         Ok(())
+     }
++
++    // 状态驱动重绘的节流:组件状态变更唤醒渲染循环时调用,`since_last_draw` 为距上一帧的时长。
++    // 返回 `Some(timer)` 则渲染循环在 timer 到期前继续服务输入,到期后再画这一帧;
++    // 输入触发的重绘不经此节流。默认 `None`(不节流,与旧行为一致)。计时器由实现方
++    // 的运行时提供,本 crate 不依赖任何 timer。
++    fn frame_pacer(&mut self, since_last_draw: Duration) -> Option<BoxFuture<'static, ()>> {
++        let _ = since_last_draw;
++        None
++    }
+ }
+ 
+ // 终端封装：纯 raw event source。
+@@ -68,6 +77,11 @@ where
+         self.inner.enable_any_motion()
+     }
+ 
++    // 状态驱动重绘的节流计时器,转发给底层终端实现(见 [`TerminalImpl::frame_pacer`])。
++    pub fn frame_pacer(&mut self, since_last_draw: Duration) -> Option<BoxFuture<'static, ()>> {
++        self.inner.frame_pacer(since_last_draw)
++    }
++
+     // 异步等待下一个 raw 事件。`None` 表示事件流结束。
+     //
+     // 不做 ctrl_c 检测(交调用方经 [`TerminalImpl::received_ctrl_c`] 判定)、不广播。

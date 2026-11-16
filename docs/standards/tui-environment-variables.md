@@ -16,6 +16,7 @@
 | `LC_ALL` | 终端 locale 的优先来源；为 `C` 或 `POSIX` 时使用 ASCII 符号。 | 同上 |
 | `LANG` | `LC_ALL` 缺失时的 locale；为 `C` 或 `POSIX` 时使用 ASCII 符号。 | 同上 |
 | `PERI_SCROLL_THROTTLE_MS` | 鼠标拖拽（滚动条 / 文本选区）节流毫秒数；滚轮滚动已逐事件落地，不受此值影响。有效整数至少按 1 ms 处理，`TuiConfig.scroll_fps` 优先；缺省 50 ms。 | `peri-tui/src/kit/message_area/scroll/throttle.rs` |
+| `PERI_TUI_MAX_FPS` | 组件状态变更（流式输出、spinner）引起的重绘的帧率上限；输入触发的重绘不受限。正整数为上限，`0` 关闭节流，空值或非法值使用缺省 60。 | `peri-tui/src/kit/terminal_input/pacer.rs` |
 | `PERI_RENDER_TIMING` | `1` 或 `true`（不区分大小写）时记录渲染阶段耗时；缺省关闭。 | `peri-tui/src/kit/message_area/vm_cache.rs` |
 | `PERI_NO_HIGHLIGHT` | `1` 或 `true` 时关闭消息区选中文本高亮；缺省关闭此回退。 | `peri-tui/src/kit/message_area/mod.rs` |
 | `PERI_DISABLE_DRAG_SELECT` | `1` 或 `true` 时跳过消息区鼠标拖拽选中；缺省允许。 | `peri-tui/src/kit/message_area/scroll/event.rs` |
